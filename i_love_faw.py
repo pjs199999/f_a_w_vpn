@@ -15,6 +15,7 @@ import os
 import time
 import json
 import tempfile
+import socket
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 import yaml
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
@@ -36,7 +37,7 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 SUB_MODE = "auto"
 
 # 订阅地址（记得把 token 换成你自己的）
-SUB_URL = "https://mojie.app/api/v1/client/subscribe?token=yourowntoken&flag=clash"
+SUB_URL = "https://mojie.app/api/v1/client/subscribe?token=2515b4575f8ea80ed52b7ba41ce65feb&flag=clash"
 
 # 本地 Clash 配置缓存文件
 SUB_LOCAL_FILE = r"mojie_clash_cached.yaml"
@@ -61,9 +62,24 @@ DEFAULT_PROXY_MODE = "pac"  # pac / global / none
 PAC_HOST = "127.0.0.1"
 PAC_PORT = 8002
 
+# v2ray 保活配置
+ENABLE_V2RAY_WATCHDOG = True
+V2RAY_WATCHDOG_INTERVAL_SEC = 10
+V2RAY_HEALTHCHECK_INTERVAL_SEC = 120
+V2RAY_HEALTHCHECK_TIMEOUT_SEC = 8
+V2RAY_HEALTHCHECK_FAILS_TO_RESTART = 2
+
 # 需要走代理的域名列表（PAC 会根据这个名单决定走不走代理）
 # 例如 ".google.com" 表示所有以此结尾的域名都走代理
 PROXY_DOMAINS = [
+    "notion.so",
+"notion.com",
+"notion.site",
+"notion-static.com",
+"api.notion.com",
+"file.notion.so",
+"amazonaws.com",
+"segment.io",
     "auth.openai.com",
     "chatgpt.com",
     "www.overleaf.com",
@@ -5646,8 +5662,13 @@ class ClashNode:
 vmess_nodes: List[ClashNode] = []
 current_v2ray_proc: Optional[subprocess.Popen] = None
 current_node: Optional[ClashNode] = None
+current_v2ray_started_at: Optional[float] = None
 current_proxy_mode: str = "none"  # none / global / pac
 _pac_server: Optional[HTTPServer] = None
+_pac_thread: Optional[threading.Thread] = None
+_state_lock = threading.RLock()
+_shutdown_event = threading.Event()
+_watchdog_thread: Optional[threading.Thread] = None
 
 
 # ---------- 工具函数：订阅相关 ----------
@@ -5768,7 +5789,16 @@ def reload_from_local_cache() -> None:
 
 # ---------- v2ray 配置与启动 ----------
 
-def build_v2ray_config_from_vmess_node(node: ClashNode) -> Dict[str, Any]:
+def get_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((PROXY_HOST, 0))
+        return int(sock.getsockname()[1])
+
+
+def build_v2ray_config_from_vmess_node(
+    node: ClashNode,
+    inbound_port: int = PROXY_PORT,
+) -> Dict[str, Any]:
     """将 Clash vmess 节点转成 v2ray config.json"""
     p = node.raw
     if p.get("type") != "vmess":
@@ -5799,7 +5829,7 @@ def build_v2ray_config_from_vmess_node(node: ClashNode) -> Dict[str, Any]:
         "inbounds": [
             {
                 "listen": PROXY_HOST,
-                "port": PROXY_PORT,
+                "port": inbound_port,
                 "protocol": "http",
                 "settings": {}
             }
@@ -5867,55 +5897,181 @@ def start_v2ray_with_config(cfg: Dict[str, Any]) -> subprocess.Popen:
     return proc
 
 
+def _terminate_v2ray_process(proc: subprocess.Popen) -> None:
+    cfg_path = getattr(proc, "_v2ray_cfg_path", None)
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        if cfg_path and os.path.exists(cfg_path):
+            try:
+                os.unlink(cfg_path)
+            except OSError:
+                pass
+
+
 def stop_v2ray():
-    global current_v2ray_proc, current_node
-    proc = current_v2ray_proc
+    global current_v2ray_proc, current_node, current_v2ray_started_at
+    with _state_lock:
+        proc = current_v2ray_proc
+        current_v2ray_proc = None
+        current_node = None
+        current_v2ray_started_at = None
+
     if proc is None:
         return
-    cfg_path = getattr(proc, "_v2ray_cfg_path", None)
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    if cfg_path and os.path.exists(cfg_path):
-        os.unlink(cfg_path)
-    current_v2ray_proc = None
-    current_node = None
+    _terminate_v2ray_process(proc)
     print("[+] 已停止 v2ray。")
 
 
 def connect_node(node: ClashNode):
     """停止当前 v2ray，使用指定节点重新启动"""
-    global current_v2ray_proc, current_node
+    global current_v2ray_proc, current_node, current_v2ray_started_at
     stop_v2ray()
     cfg = build_v2ray_config_from_vmess_node(node)
     proc = start_v2ray_with_config(cfg)
-    current_v2ray_proc = proc
-    current_node = node
+    with _state_lock:
+        current_v2ray_proc = proc
+        current_node = node
+        current_v2ray_started_at = time.monotonic()
     print(f"[+] 已连接节点：{node.name}，本地 HTTP 代理：http://{PROXY_HOST}:{PROXY_PORT}")
+
+
+def proxy_healthcheck() -> bool:
+    proxies = {
+        "http":  f"http://{PROXY_HOST}:{PROXY_PORT}",
+        "https": f"http://{PROXY_HOST}:{PROXY_PORT}",
+    }
+    try:
+        session = requests.Session()
+        session.trust_env = False
+        r = session.get(
+            TEST_URL,
+            proxies=proxies,
+            timeout=V2RAY_HEALTHCHECK_TIMEOUT_SEC,
+            verify=False,
+        )
+        return r.status_code == 204 and r.content in (b"", None)
+    except Exception:
+        return False
+
+
+def _restart_current_node(reason: str) -> None:
+    with _state_lock:
+        node = current_node
+    if node is None:
+        return
+    print(f"\n[!] {reason}，正在重启当前节点：{node.name}")
+    try:
+        connect_node(node)
+    except Exception as e:
+        print(f"[!] 自动重启 v2ray 失败：{e}")
+
+
+def _v2ray_watchdog_loop() -> None:
+    last_healthcheck = time.monotonic()
+    failed_healthchecks = 0
+
+    while not _shutdown_event.wait(V2RAY_WATCHDOG_INTERVAL_SEC):
+        with _state_lock:
+            proc = current_v2ray_proc
+            started_at = current_v2ray_started_at
+
+        if proc is None:
+            failed_healthchecks = 0
+            last_healthcheck = time.monotonic()
+            continue
+
+        exit_code = proc.poll()
+        if exit_code is not None:
+            failed_healthchecks = 0
+            last_healthcheck = time.monotonic()
+            _restart_current_node(f"v2ray 进程已退出，退出码：{exit_code}")
+            continue
+
+        now = time.monotonic()
+        if now - last_healthcheck < V2RAY_HEALTHCHECK_INTERVAL_SEC:
+            continue
+        last_healthcheck = now
+
+        # 刚启动后的短时间内避免误判，给 v2ray 建连留出缓冲。
+        if started_at is not None and now - started_at < 15:
+            continue
+
+        if proxy_healthcheck():
+            failed_healthchecks = 0
+            continue
+
+        failed_healthchecks += 1
+        print(
+            f"\n[!] 代理健康检查失败 "
+            f"({failed_healthchecks}/{V2RAY_HEALTHCHECK_FAILS_TO_RESTART})"
+        )
+        if failed_healthchecks >= V2RAY_HEALTHCHECK_FAILS_TO_RESTART:
+            failed_healthchecks = 0
+            _restart_current_node("代理连续健康检查失败")
+
+
+def start_v2ray_watchdog() -> None:
+    global _watchdog_thread
+    if not ENABLE_V2RAY_WATCHDOG:
+        return
+    if _watchdog_thread is not None and _watchdog_thread.is_alive():
+        return
+    _shutdown_event.clear()
+    _watchdog_thread = threading.Thread(
+        target=_v2ray_watchdog_loop,
+        name="v2ray-watchdog",
+        daemon=True,
+    )
+    _watchdog_thread.start()
+    print("[+] v2ray watchdog 已启动。")
+
+
+def stop_v2ray_watchdog() -> None:
+    global _watchdog_thread
+    _shutdown_event.set()
+    thread = _watchdog_thread
+    _watchdog_thread = None
+    if thread is not None:
+        thread.join(timeout=2)
 
 
 # ---------- 测速 ----------
 
 def measure_node_once(node: ClashNode) -> Optional[float]:
-    """单次测速（临时启动 v2ray，测完即退出）"""
     print(f"[测] 节点：{node.name}")
-    cfg = build_v2ray_config_from_vmess_node(node)
+    test_port = get_free_tcp_port()
+    cfg = build_v2ray_config_from_vmess_node(node, inbound_port=test_port)
     proc = start_v2ray_with_config(cfg)
     try:
         time.sleep(1.5)
         proxies = {
-            "http": f"http://{PROXY_HOST}:{PROXY_PORT}",
-            "https": f"http://{PROXY_HOST}:{PROXY_PORT}",
+            "http":  f"http://{PROXY_HOST}:{test_port}",
+            "https": f"http://{PROXY_HOST}:{test_port}",
         }
         start = time.perf_counter()
         session = requests.Session()
         session.trust_env = False
         r = session.get(TEST_URL, proxies=proxies, timeout=8, verify=False)
-        if r.status_code not in (200, 204):
-            print(f"  ! HTTP 状态码：{r.status_code}")
+
+        # ---- 更严格的判断 START ----
+        if r.status_code != 204:
+            print(f"  ! 期望 204，实际 {r.status_code}，视为失败")
             return None
+        if r.content not in (b"", None):
+            print(f"  ! 返回内容非空（可能是拦截页），视为失败")
+            return None
+        # ---- 更严格的判断 END ----
+
         latency_ms = (time.perf_counter() - start) * 1000.0
         print(f"  => 延迟：{latency_ms:.1f} ms")
         return latency_ms
@@ -5923,14 +6079,7 @@ def measure_node_once(node: ClashNode) -> Optional[float]:
         print(f"  ! 测试失败：{e}")
         return None
     finally:
-        cfg_path = getattr(proc, "_v2ray_cfg_path", None)
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        if cfg_path and os.path.exists(cfg_path):
-            os.unlink(cfg_path)
+        _terminate_v2ray_process(proc)
 
 
 def fulltest_all_nodes() -> Optional[ClashNode]:
@@ -5959,8 +6108,38 @@ def fulltest_all_nodes() -> Optional[ClashNode]:
     print(f"[+] 最优节点：{best_node.name}，延迟 {best_lat:.1f} ms")
     return best_node
 
+def test_google_via_proxy():
+    proxies = {
+        "http":  f"http://{PROXY_HOST}:{PROXY_PORT}",
+        "https": f"http://{PROXY_HOST}:{PROXY_PORT}",
+    }
+    url = "https://www.google.com/"
+    print(f"[调试] 通过本地代理访问 {url}")
+    try:
+        session = requests.Session()
+        session.trust_env = False
+        r = session.get(url, proxies=proxies, timeout=10, verify=False)
+        print(f"  状态码: {r.status_code}")
+        print(f"  最终URL: {r.url}")
+        print(f"  前 200 字节内容: {r.text[:200]!r}")
+    except Exception as e:
+        print(f"  访问失败: {e}")
+
 
 # ---------- Windows 代理 & PAC ----------
+
+def refresh_windows_proxy_settings():
+    """通知 WinINet 重新加载当前用户代理设置。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        internet_set_option = ctypes.windll.Wininet.InternetSetOptionW
+        internet_set_option(None, 39, None, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+        internet_set_option(None, 37, None, 0)  # INTERNET_OPTION_REFRESH
+    except Exception as e:
+        print(f"[!] 刷新 Windows 代理设置失败：{e}")
+
 
 def set_windows_global_proxy(host: str, port: int):
     try:
@@ -5974,6 +6153,7 @@ def set_windows_global_proxy(host: str, port: int):
         winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_str)
         winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, "")
+    refresh_windows_proxy_settings()
     print(f"[+] 已设置 Windows 全局代理：{proxy_str}")
 
 
@@ -5988,6 +6168,7 @@ def set_windows_pac(pac_url: str):
         winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
         winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, "")
         winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
+    refresh_windows_proxy_settings()
     print(f"[+] 已设置 Windows PAC：{pac_url}")
 
 
@@ -6003,6 +6184,7 @@ def disable_windows_proxy():
         winreg.SetValueEx(key, "ProxyEnable", 0, REG_DWORD, 0)
         winreg.SetValueEx(key, "ProxyServer", 0, REG_SZ, "")
         winreg.SetValueEx(key, "AutoConfigURL", 0, REG_SZ, "")
+    refresh_windows_proxy_settings()
     print("[+] 已关闭 Windows 系统代理。")
 
 
@@ -6056,18 +6238,23 @@ function FindProxyForURL(url, host) {{
 """
     return pac.strip() + "\n"
 
-
-
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
 
 
 class PacHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         content = generate_pac_content().encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        self.wfile.write(content)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ns-proxy-autoconfig")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
 
     def log_message(self, format, *args):
         # 静音
@@ -6075,43 +6262,76 @@ class PacHandler(BaseHTTPRequestHandler):
 
 
 def start_pac_server():
-    global _pac_server
+    global _pac_server, _pac_thread
     if _pac_server is not None:
         return
-    server = HTTPServer((PAC_HOST, PAC_PORT), PacHandler)
+    server = ReusableThreadingHTTPServer((PAC_HOST, PAC_PORT), PacHandler)
     _pac_server = server
 
     def _serve():
         try:
-            server.serve_forever()
-        except Exception:
-            pass
+            server.serve_forever(poll_interval=0.2)
+        except Exception as e:
+            print(f"[!] PAC 服务异常退出：{e}")
 
-    t = threading.Thread(target=_serve, daemon=True)
+    t = threading.Thread(target=_serve, name="pac-server", daemon=True)
     t.start()
+    _pac_thread = t
     print(f"[+] PAC 服务已启动：http://{PAC_HOST}:{PAC_PORT}/proxy.pac")
 
 
 def stop_pac_server():
-    global _pac_server
-    if _pac_server is not None:
+    global _pac_server, _pac_thread
+    server = _pac_server
+    thread = _pac_thread
+    if server is None:
+        return
+
+    _pac_server = None
+    _pac_thread = None
+
+    def _shutdown():
         try:
-            _pac_server.shutdown()
-            _pac_server.server_close()
-            print("[+] PAC 服务已停止。")
+            server.shutdown()
         except Exception:
             pass
-        _pac_server = None
+
+    shutdown_thread = threading.Thread(target=_shutdown, name="pac-shutdown", daemon=True)
+    shutdown_thread.start()
+    shutdown_thread.join(timeout=2)
+    if shutdown_thread.is_alive():
+        print("[!] PAC 服务停止等待超时，继续切换代理模式。")
+
+    try:
+        server.server_close()
+    except Exception:
+        pass
+    if thread is not None:
+        thread.join(timeout=1)
+    print("[+] PAC 服务已停止。")
 
 
 def apply_proxy_mode(mode: str):
     """切换系统代理模式：global / pac / none"""
     global current_proxy_mode
-    mode = mode.lower()
-    if mode == current_proxy_mode:
-        print(f"[*] 代理模式已是 {mode}，无需切换。")
+    mode = mode.strip().lower()
+    if mode not in ("global", "pac", "none"):
+        print(f"[!] 未知代理模式：{mode}（可用：global / pac / none）")
         return
 
+    if mode == current_proxy_mode:
+        print(f"[*] 代理模式已是 {mode}，重新应用当前设置。")
+        if mode == "global":
+            set_windows_global_proxy(PROXY_HOST, PROXY_PORT)
+        elif mode == "pac":
+            start_pac_server()
+            set_windows_pac(f"http://{PAC_HOST}:{PAC_PORT}/proxy.pac")
+        else:
+            stop_pac_server()
+            disable_windows_proxy()
+        return
+
+    print(f"[*] 正在切换代理模式：{current_proxy_mode} -> {mode}")
     if mode == "global":
         stop_pac_server()
         set_windows_global_proxy(PROXY_HOST, PROXY_PORT)
@@ -6125,8 +6345,6 @@ def apply_proxy_mode(mode: str):
         stop_pac_server()
         disable_windows_proxy()
         current_proxy_mode = "none"
-    else:
-        print(f"[!] 未知代理模式：{mode}（可用：global / pac / none）")
 
 
 # ---------- 命令行交互 ----------
@@ -6206,15 +6424,33 @@ def cmd_best():
 
 def cmd_info():
     print("当前状态：")
-    if current_node is not None:
-        print(f"  节点：{current_node.name}")
+    with _state_lock:
+        node = current_node
+        proc = current_v2ray_proc
+        started_at = current_v2ray_started_at
+
+    if node is not None:
+        print(f"  节点：{node.name}")
     else:
         print("  节点：未连接")
+
+    if proc is None:
+        print("  v2ray 进程：未运行")
+    else:
+        exit_code = proc.poll()
+        if exit_code is None:
+            uptime = int(time.monotonic() - started_at) if started_at is not None else 0
+            print(f"  v2ray 进程：运行中（pid={proc.pid}, uptime={uptime}s）")
+        else:
+            print(f"  v2ray 进程：已退出（exit={exit_code}）")
+
     print(f"  系统代理模式：{current_proxy_mode}")
     print(f"  本地 HTTP 代理：http://{PROXY_HOST}:{PROXY_PORT}")
+    print(f"  PAC 服务：{'运行中' if _pac_server is not None else '未运行'}")
+    print(f"  watchdog：{'运行中' if _watchdog_thread is not None and _watchdog_thread.is_alive() else '未运行'}")
     if current_proxy_mode == "pac":
         print(f"  PAC 地址：http://{PAC_HOST}:{PAC_PORT}/proxy.pac")
-        print(f"  代理域名名单：{PROXY_DOMAINS}")
+        print(f"  代理域名数量：{len(PROXY_DOMAINS)}")
 
 
 def repl():
@@ -6273,6 +6509,8 @@ def repl():
                 print(f"[!] 从本地缓存重新加载失败：{e}")
         elif cmd == "info":
             cmd_info()
+        elif cmd == "testgoogle":
+            test_google_via_proxy()
         else:
             print(f"[!] 未知命令：{cmd}，输入 help 查看帮助。")
 
@@ -6293,9 +6531,11 @@ def main():
         return
 
     try:
+        start_v2ray_watchdog()
         repl()
     finally:
         # 退出时清理
+        stop_v2ray_watchdog()
         stop_v2ray()
         apply_proxy_mode("none")
         print("[+] 已退出。")
